@@ -1,6 +1,6 @@
 import { Router } from 'express';
-import { employees, addAuditLog } from '../data/store.js';
-import { provisionEmployee, revokeEmployeeAccess } from '../services/identityMock.js';
+import { insertEmployee, revokeEmployeeInDb, addAuditLog } from '../data/store.js';
+import { provisionEmployee } from '../services/identityMock.js';
 import { verifyHmacSignature } from '../middlewares/hmacAuth.js';
 
 const router = Router();
@@ -8,7 +8,7 @@ const router = Router();
 /**
  * POST /api/webhooks/hr-events
  * Menerima webhook M2M dari SaaS HR Eksternal (Workday / BambooHR)
- * Diproteksi secara kriptografis oleh HMAC-SHA256
+ * Diproteksi secara kriptografis oleh HMAC-SHA256 & disimpan ke SQL
  */
 router.post('/hr-events', verifyHmacSignature, (req, res) => {
   const { eventType, data } = req.body;
@@ -20,11 +20,13 @@ router.post('/hr-events', verifyHmacSignature, (req, res) => {
     });
   }
 
-  // 1. Event Karyawan Baru (Auto-Provisioning)
+  // 1. Event Karyawan Baru (Auto-Provisioning M2M)
   if (eventType === 'EMPLOYEE_HIRED') {
     const { fullName, personalEmail, department, role } = data;
     const newEmployee = provisionEmployee({ fullName, personalEmail, department, role });
-    employees.unshift(newEmployee);
+    
+    // Simpan permanen ke database SQLite
+    insertEmployee(newEmployee);
 
     addAuditLog({
       action: 'WEBHOOK_PROVISION_SUCCESS',
@@ -36,22 +38,21 @@ router.post('/hr-events', verifyHmacSignature, (req, res) => {
 
     return res.status(201).json({
       success: true,
-      message: 'Webhook diproses: Karyawan berhasil diprovisi.',
+      message: 'Webhook diproses: Karyawan berhasil diprovisi ke Database SQL.',
       employee: newEmployee
     });
   }
 
-  // 2. Event Pemutusan Kerja / Resign (Auto-Offboarding)
+  // 2. Event Pemutusan Kerja / Resign (Auto-Offboarding M2M)
   if (eventType === 'EMPLOYEE_TERMINATED') {
     const { employeeId } = data;
-    const index = employees.findIndex(e => e.id === employeeId);
+    
+    // Cabut akses instan di database SQLite
+    const revoked = revokeEmployeeInDb(employeeId);
 
-    if (index === -1) {
+    if (!revoked) {
       return res.status(404).json({ success: false, message: 'Karyawan tidak ditemukan.' });
     }
-
-    const revoked = revokeEmployeeAccess(employees[index]);
-    employees[index] = revoked;
 
     addAuditLog({
       action: 'WEBHOOK_OFFBOARD_SUCCESS',
@@ -63,7 +64,7 @@ router.post('/hr-events', verifyHmacSignature, (req, res) => {
 
     return res.json({
       success: true,
-      message: 'Webhook diproses: Akses karyawan berhasil dicabut instan.',
+      message: 'Webhook diproses: Akses karyawan berhasil dicabut instan di Database SQL.',
       employee: revoked
     });
   }
